@@ -29,6 +29,7 @@ import static org.mockito.Matchers.any;
 import static org.mockito.Matchers.anyString;
 import static org.mockito.Matchers.eq;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.openlmis.report.i18n.AuthorizationMessageKeys.ERROR_RIGHT_NOT_FOUND;
@@ -44,6 +45,7 @@ import static org.powermock.api.mockito.PowerMockito.doNothing;
 import static org.powermock.api.mockito.PowerMockito.mock;
 import static org.powermock.api.mockito.PowerMockito.mockStatic;
 import static org.powermock.api.mockito.PowerMockito.spy;
+import static org.powermock.api.mockito.PowerMockito.verifyStatic;
 import static org.powermock.api.mockito.PowerMockito.whenNew;
 
 import java.awt.image.BufferedImage;
@@ -52,7 +54,6 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.ObjectOutputStream;
-import java.net.URLClassLoader;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -61,7 +62,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.MissingResourceException;
 import java.util.Optional;
 import java.util.ResourceBundle;
 import java.util.Set;
@@ -69,14 +69,12 @@ import java.util.UUID;
 import javax.imageio.ImageIO;
 import javax.servlet.http.HttpServletRequest;
 
-import net.sf.jasperreports.engine.JRException;
 import net.sf.jasperreports.engine.JRExpression;
 import net.sf.jasperreports.engine.JRParameter;
 import net.sf.jasperreports.engine.JRPropertiesMap;
 import net.sf.jasperreports.engine.JasperCompileManager;
 import net.sf.jasperreports.engine.JasperReport;
 import net.sf.jasperreports.engine.type.OrientationEnum;
-import net.sf.jasperreports.engine.util.JRLoader;
 
 import org.junit.Before;
 import org.junit.Rule;
@@ -96,10 +94,12 @@ import org.openlmis.report.exception.JasperReportViewException;
 import org.openlmis.report.exception.ReportingException;
 import org.openlmis.report.exception.ValidationMessageException;
 import org.openlmis.report.i18n.ReportImageMessageKeys;
+import org.openlmis.report.i18n.ReportTranslationBundleProvider;
 import org.openlmis.report.repository.JasperTemplateRepository;
 import org.openlmis.report.repository.ReportCategoryRepository;
 import org.openlmis.report.repository.ReportImageRepository;
 import org.openlmis.report.service.referencedata.RightReferenceDataService;
+import org.openlmis.report.utils.JasperReportDeserializer;
 import org.powermock.core.classloader.annotations.PrepareForTest;
 import org.powermock.modules.junit4.PowerMockRunner;
 import org.powermock.modules.junit4.PowerMockRunnerDelegate;
@@ -111,8 +111,6 @@ import org.springframework.web.multipart.MultipartFile;
 @PrepareForTest({
     JasperTemplateService.class,
     JasperCompileManager.class,
-    ResourceBundle.class,
-    JRLoader.class,
     java.nio.file.Files.class
 })
 @SuppressWarnings("PMD.TooManyMethods")
@@ -129,6 +127,12 @@ public class JasperTemplateServiceTest {
 
   @Mock
   private ReportCategoryRepository reportCategoryRepository;
+
+  @Mock
+  private ReportTranslationBundleProvider translationBundleProvider;
+
+  @Mock
+  private JasperReportDeserializer reportDeserializer;
 
   @InjectMocks
   private JasperTemplateService jasperTemplateService;
@@ -147,17 +151,14 @@ public class JasperTemplateServiceTest {
   private static final String PARAM4 = "param4";
   private static final String PARAM_NAME = "name";
   private static final String IMAGE_NAME = "image";
-  private static final String RESOURCE_BUNDLE_NAME = "report_translations";
-  private static final String RESOURCE_BUNDLE_CLASSPATH = "resourceBundles/report_translations";
-  private static final String RESOURCE_BUNDLE_KEY = "resource_bundle_key";
-  private static final String RESOURCE_BUNDLE_PATH = "/config/reports/resourceBundles";
   private static final String HEADER_PARAM_NAME = "headerTemplate";
   private static final String CONFIG_PATH_CONST = "/config/reports/";
-  private static final String DUMMY_FILE_URI = "file://dummy";
   private static final String JRXML_EXTENSION = ".jrxml";
   private static final String HEADER_CONFIG_PROPERTIES = "/config/reports/header_config.properties";
   private static final String GLOBAL_HEADER_LANDSCAPE = "GlobalHeaderLandscape";
   private static final String GLOBAL_HEADER_PORTRAIT = "GlobalHeaderPortrait";
+  private static final String GLOBAL_HEADER_PORTRAIT_PATH =
+      "/config/reports/GlobalHeaderPortrait.jrxml";
   private static final String DESC = "desc";
   private static final String USERS_MANAGE = "USERS_MANAGE";
   private static final String JAVA_LANG_STRING = "java.lang.String";
@@ -833,132 +834,23 @@ public class JasperTemplateServiceTest {
   }
 
   @Test
-  public void getLocaleBundleShouldReturnEmptyMapForInvalidResourceBundleNames() throws Exception {
+  public void getLocaleBundleShouldReturnEmptyMapForNullLocaleString() throws Exception {
     assertTrue(jasperTemplateService.getLocaleBundleParameters(null).isEmpty());
   }
 
   @Test
-  public void getLocaleBundleShouldFallbackToEnglishWhenLocaleBuilderThrows() throws Exception {
-    File mockDir = mock(File.class);
-    whenNew(File.class).withArguments(RESOURCE_BUNDLE_PATH).thenReturn(mockDir);
-    when(mockDir.exists()).thenReturn(true);
-    when(mockDir.isDirectory()).thenReturn(true);
-    when(mockDir.toURI()).thenReturn(new java.net.URI(DUMMY_FILE_URI));
+  public void getLocaleBundleShouldReturnEmptyMapWhenProviderHasNoBundle() throws Exception {
+    given(translationBundleProvider.getBundle(any(Locale.class))).willReturn(null);
 
-    ResourceBundle mockBundle = mock(ResourceBundle.class);
-    mockStatic(ResourceBundle.class);
-    when(ResourceBundle.getBundle(eq(RESOURCE_BUNDLE_NAME), any(Locale.class),
-        any(URLClassLoader.class))).thenReturn(mockBundle);
-
-    Map<String, Object> result = jasperTemplateService
-        .getLocaleBundleParameters("invalid@locale#string");
-
-    assertEquals(Locale.ENGLISH, result.get(JRParameter.REPORT_LOCALE));
-  }
-
-  @Test
-  public void getLocaleBundleShouldReturnEmptyMapIfResourceBundleDirectoryDoesNotExist()
-      throws Exception {
-    File mockDir = mock(File.class);
-    whenNew(File.class).withArguments(RESOURCE_BUNDLE_PATH).thenReturn(mockDir);
-
-    when(mockDir.exists()).thenReturn(false);
-
-    mockStatic(ResourceBundle.class);
-    when(ResourceBundle.getBundle(eq(RESOURCE_BUNDLE_NAME), any(Locale.class)))
-        .thenThrow(new MissingResourceException("Test", RESOURCE_BUNDLE_NAME, RESOURCE_BUNDLE_KEY));
-
-    assertTrue(jasperTemplateService.getLocaleBundleParameters("en").isEmpty());
-
-    when(mockDir.exists()).thenReturn(true);
-    when(mockDir.isDirectory()).thenReturn(false);
-    assertTrue(jasperTemplateService.getLocaleBundleParameters("en").isEmpty());
-  }
-
-  @Test
-  public void getLocaleBundleShouldFallbackToInternalBundleWhenConfigDirectoryNotFound()
-      throws Exception {
-    File mockDir = mock(File.class);
-    whenNew(File.class).withArguments(RESOURCE_BUNDLE_PATH).thenReturn(mockDir);
-    when(mockDir.exists()).thenReturn(false);
-
-    ResourceBundle fallbackBundle = mock(ResourceBundle.class);
-
-    mockStatic(ResourceBundle.class);
-    when(ResourceBundle.getBundle(eq(RESOURCE_BUNDLE_CLASSPATH), any(Locale.class)))
-        .thenReturn(fallbackBundle);
-
-    Map<String, Object> result = jasperTemplateService
-        .getLocaleBundleParameters("en");
-
-    assertEquals(2, result.size());
-    assertEquals(fallbackBundle, result.get(JRParameter.REPORT_RESOURCE_BUNDLE));
-    assertEquals(Locale.ENGLISH, result.get(JRParameter.REPORT_LOCALE));
-  }
-
-  @Test
-  public void getLocaleBundleShouldFallbackToInternalBundleWhenConfigBundleNotFound()
-      throws Exception {
-    File mockDir = mock(File.class);
-    whenNew(File.class).withArguments(RESOURCE_BUNDLE_PATH).thenReturn(mockDir);
-    when(mockDir.exists()).thenReturn(true);
-    when(mockDir.isDirectory()).thenReturn(true);
-    when(mockDir.toURI()).thenReturn(new java.net.URI(DUMMY_FILE_URI));
-
-    ResourceBundle fallbackBundle = mock(ResourceBundle.class);
-
-    mockStatic(ResourceBundle.class);
-
-    when(ResourceBundle.getBundle(eq(RESOURCE_BUNDLE_NAME), any(Locale.class),
-        any(URLClassLoader.class)))
-        .thenThrow(new MissingResourceException("Missing resource from config",
-            "ResourceBundle", RESOURCE_BUNDLE_KEY));
-
-    when(ResourceBundle.getBundle(eq(RESOURCE_BUNDLE_CLASSPATH), any(Locale.class)))
-        .thenReturn(fallbackBundle);
-
-    Map<String, Object> result = jasperTemplateService
-        .getLocaleBundleParameters("fr");
-
-    assertEquals(2, result.size());
-    assertEquals(fallbackBundle, result.get(JRParameter.REPORT_RESOURCE_BUNDLE));
-    assertEquals(new Locale.Builder().setLanguageTag("fr").build(),
-        result.get(JRParameter.REPORT_LOCALE));
-  }
-
-  @Test
-  public void getLocaleBundleShouldReturnEmptyMapIfTranslationBundleIsMissingFromDisk()
-      throws Exception {
-    File mockDir = mock(File.class);
-    whenNew(File.class).withArguments(RESOURCE_BUNDLE_PATH).thenReturn(mockDir);
-    when(mockDir.exists()).thenReturn(true);
-    when(mockDir.isDirectory()).thenReturn(true);
-    when(mockDir.toURI()).thenReturn(new java.net.URI(DUMMY_FILE_URI));
-
-    mockStatic(ResourceBundle.class);
-
-    when(ResourceBundle.getBundle(anyString(), any(Locale.class), any(URLClassLoader.class)))
-        .thenThrow(new MissingResourceException("Missing resource exception occurred",
-            "ResourceBundle", RESOURCE_BUNDLE_KEY));
     assertTrue(jasperTemplateService.getLocaleBundleParameters("en").isEmpty());
   }
 
   @Test
   public void getLocaleBundleShouldReturnMapWithBundleAndLocale() throws Exception {
-    // Mock the Config Directory
-    File mockDir = mock(File.class);
-    whenNew(File.class).withArguments(RESOURCE_BUNDLE_PATH).thenReturn(mockDir);
-    when(mockDir.exists()).thenReturn(true);
-    when(mockDir.isDirectory()).thenReturn(true);
-    when(mockDir.toURI()).thenReturn(new java.net.URI(DUMMY_FILE_URI));
-
     ResourceBundle mockBundle = mock(ResourceBundle.class);
-    mockStatic(ResourceBundle.class);
-    when(ResourceBundle.getBundle(eq(RESOURCE_BUNDLE_NAME), any(Locale.class),
-        any(URLClassLoader.class))).thenReturn(mockBundle);
+    given(translationBundleProvider.getBundle(any(Locale.class))).willReturn(mockBundle);
 
-    Map<String, Object> result = jasperTemplateService
-        .getLocaleBundleParameters("fr");
+    Map<String, Object> result = jasperTemplateService.getLocaleBundleParameters("fr");
 
     assertEquals(2, result.size());
     assertEquals(mockBundle, result.get(JRParameter.REPORT_RESOURCE_BUNDLE));
@@ -968,43 +860,13 @@ public class JasperTemplateServiceTest {
 
   @Test
   public void getLocaleBundleShouldFallbackToEnglishForInvalidLocale() throws Exception {
-    File mockDir = mock(File.class);
-    whenNew(File.class).withArguments(RESOURCE_BUNDLE_PATH).thenReturn(mockDir);
-    when(mockDir.exists()).thenReturn(true);
-    when(mockDir.isDirectory()).thenReturn(true);
-    when(mockDir.toURI()).thenReturn(new java.net.URI(DUMMY_FILE_URI));
-
     ResourceBundle mockBundle = mock(ResourceBundle.class);
-    mockStatic(ResourceBundle.class);
-    when(ResourceBundle.getBundle(eq(RESOURCE_BUNDLE_NAME), any(Locale.class),
-        any(URLClassLoader.class))).thenReturn(mockBundle);
+    given(translationBundleProvider.getBundle(any(Locale.class))).willReturn(mockBundle);
 
-    Map<String, Object> result = jasperTemplateService
-        .getLocaleBundleParameters("invalid_locale");
+    Map<String, Object> result =
+        jasperTemplateService.getLocaleBundleParameters("invalid@locale#string");
 
     assertEquals(Locale.ENGLISH, result.get(JRParameter.REPORT_LOCALE));
-  }
-
-  @Test
-  public void getLocaleBundleShouldFallBackToInternalWhenExternalBundleMissing()
-      throws Exception {
-    File mockDir = mock(File.class);
-    whenNew(File.class).withArguments(RESOURCE_BUNDLE_PATH).thenReturn(mockDir);
-    when(mockDir.exists()).thenReturn(true);
-    when(mockDir.isDirectory()).thenReturn(true);
-    when(mockDir.toURI()).thenReturn(new java.net.URI(DUMMY_FILE_URI));
-
-    mockStatic(ResourceBundle.class);
-    when(ResourceBundle.getBundle(eq(RESOURCE_BUNDLE_NAME), any(Locale.class),
-        any(URLClassLoader.class)))
-        .thenThrow(new MissingResourceException("Missing", RESOURCE_BUNDLE_NAME,
-            RESOURCE_BUNDLE_KEY));
-
-    when(ResourceBundle.getBundle(eq(RESOURCE_BUNDLE_CLASSPATH), any(Locale.class)))
-        .thenThrow(new MissingResourceException("Fallback missing", RESOURCE_BUNDLE_NAME,
-            RESOURCE_BUNDLE_KEY));
-
-    assertTrue(jasperTemplateService.getLocaleBundleParameters("en").isEmpty());
   }
 
   @Test
@@ -1019,8 +881,7 @@ public class JasperTemplateServiceTest {
     byte[] templateData = new byte[]{1, 2, 3};
 
     JasperReport mockReport = mock(JasperReport.class);
-    mockStatic(JRLoader.class);
-    when(JRLoader.loadObject(any(InputStream.class))).thenReturn(mockReport);
+    when(reportDeserializer.deserialize(any(byte[].class))).thenReturn(mockReport);
 
     JasperReport result = jasperTemplateService.loadReport(templateData);
 
@@ -1029,8 +890,8 @@ public class JasperTemplateServiceTest {
 
   @Test
   public void loadReportWithByteArrayShouldThrowExceptionForInvalidReportFile() throws Exception {
-    mockStatic(JRLoader.class);
-    when(JRLoader.loadObject(any(InputStream.class))).thenThrow(new JRException("Invalid file"));
+    when(reportDeserializer.deserialize(any(byte[].class)))
+        .thenThrow(new ClassNotFoundException("Invalid file"));
 
     expectedException.expect(ReportingException.class);
     expectedException.expectMessage(ERROR_REPORTING_FILE_INVALID);
@@ -1052,8 +913,7 @@ public class JasperTemplateServiceTest {
     when(template.getData()).thenReturn(templateData);
 
     JasperReport mockReport = mock(JasperReport.class);
-    mockStatic(JRLoader.class);
-    when(JRLoader.loadObject(any(InputStream.class))).thenReturn(mockReport);
+    when(reportDeserializer.deserialize(any(byte[].class))).thenReturn(mockReport);
 
     JasperReport result = jasperTemplateService.loadReport(template);
 
@@ -1066,8 +926,8 @@ public class JasperTemplateServiceTest {
     byte[] templateData = new byte[]{1, 2, 3};
     when(template.getData()).thenReturn(templateData);
 
-    mockStatic(JRLoader.class);
-    when(JRLoader.loadObject(any(InputStream.class))).thenThrow(new JRException("Invalid file"));
+    when(reportDeserializer.deserialize(any(byte[].class)))
+        .thenThrow(new ClassNotFoundException("Invalid file"));
 
     expectedException.expect(ReportingException.class);
     expectedException.expectMessage(ERROR_REPORTING_FILE_INVALID);
@@ -1093,7 +953,7 @@ public class JasperTemplateServiceTest {
     tempJrxml.deleteOnExit();
 
     File mockHeaderFile = mock(File.class);
-    whenNew(File.class).withArguments("/config/reports/GlobalHeaderPortrait.jrxml")
+    whenNew(File.class).withArguments(GLOBAL_HEADER_PORTRAIT_PATH)
         .thenReturn(mockHeaderFile);
     when(mockHeaderFile.exists()).thenReturn(true);
     when(mockHeaderFile.toPath()).thenReturn(tempJrxml.toPath());
@@ -1139,7 +999,7 @@ public class JasperTemplateServiceTest {
     }
 
     File mockHeaderFile = mock(File.class);
-    whenNew(File.class).withArguments("/config/reports/GlobalHeaderPortrait.jrxml")
+    whenNew(File.class).withArguments(GLOBAL_HEADER_PORTRAIT_PATH)
         .thenReturn(mockHeaderFile);
     when(mockHeaderFile.exists()).thenReturn(true);
     when(mockHeaderFile.toPath()).thenReturn(tempJrxml.toPath());
@@ -1167,6 +1027,48 @@ public class JasperTemplateServiceTest {
     assertEquals(mockCompiledHeader, result.get(HEADER_PARAM_NAME));
     assertEquals("Test Title", result.get("title"));
     assertNull(result.get("logoImage"));
+  }
+
+  @Test
+  public void getGlobalHeaderShouldCacheCompiledHeader() throws Exception {
+    JasperReport parentReport = mock(JasperReport.class);
+    JRParameter headerParam = mock(JRParameter.class);
+    when(headerParam.getName()).thenReturn(HEADER_PARAM_NAME);
+    when(parentReport.getParameters()).thenReturn(new JRParameter[]{headerParam});
+    when(parentReport.getOrientationValue()).thenReturn(OrientationEnum.PORTRAIT);
+
+    File mockConfigDir = mock(File.class);
+    whenNew(File.class).withArguments(CONFIG_PATH_CONST).thenReturn(mockConfigDir);
+    when(mockConfigDir.exists()).thenReturn(true);
+    when(mockConfigDir.isDirectory()).thenReturn(true);
+
+    File tempJrxml = File.createTempFile(GLOBAL_HEADER_PORTRAIT, JRXML_EXTENSION);
+    tempJrxml.deleteOnExit();
+
+    File mockHeaderFile = mock(File.class);
+    whenNew(File.class).withArguments(GLOBAL_HEADER_PORTRAIT_PATH)
+        .thenReturn(mockHeaderFile);
+    when(mockHeaderFile.exists()).thenReturn(true);
+    when(mockHeaderFile.toPath()).thenReturn(tempJrxml.toPath());
+
+    JasperReport mockCompiledHeader = mock(JasperReport.class);
+    mockStatic(JasperCompileManager.class);
+    when(JasperCompileManager.compileReport(any(InputStream.class)))
+        .thenReturn(mockCompiledHeader);
+
+    File mockConfigFile = mock(File.class);
+    whenNew(File.class).withArguments(HEADER_CONFIG_PROPERTIES)
+        .thenReturn(mockConfigFile);
+    when(mockConfigFile.exists()).thenReturn(false);
+
+    jasperTemplateService.getMapSubreportGlobalHeaderParameters(parentReport);
+    Map<String, Object> secondResult = jasperTemplateService
+        .getMapSubreportGlobalHeaderParameters(parentReport);
+
+    // second generation is served from the cache - no recompilation
+    assertEquals(mockCompiledHeader, secondResult.get(HEADER_PARAM_NAME));
+    verifyStatic(JasperCompileManager.class, times(1));
+    JasperCompileManager.compileReport(any(InputStream.class));
   }
 
   @Test
@@ -1254,7 +1156,7 @@ public class JasperTemplateServiceTest {
     when(mockConfigDir.isDirectory()).thenReturn(true);
 
     File mockHeaderFile = mock(File.class);
-    whenNew(File.class).withArguments("/config/reports/GlobalHeaderPortrait.jrxml")
+    whenNew(File.class).withArguments(GLOBAL_HEADER_PORTRAIT_PATH)
         .thenReturn(mockHeaderFile);
     when(mockHeaderFile.exists()).thenReturn(false);
 
