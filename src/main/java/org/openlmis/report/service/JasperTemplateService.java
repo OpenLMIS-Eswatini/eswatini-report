@@ -32,10 +32,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InvalidClassException;
 import java.io.ObjectOutputStream;
 import java.net.MalformedURLException;
-import java.net.URL;
-import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -45,11 +44,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.MissingResourceException;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.ResourceBundle;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import javax.imageio.ImageIO;
 import javax.servlet.http.HttpServletRequest;
@@ -58,7 +57,6 @@ import net.sf.jasperreports.engine.JRParameter;
 import net.sf.jasperreports.engine.JasperCompileManager;
 import net.sf.jasperreports.engine.JasperReport;
 import net.sf.jasperreports.engine.type.OrientationEnum;
-import net.sf.jasperreports.engine.util.JRLoader;
 
 import org.openlmis.report.domain.JasperTemplate;
 import org.openlmis.report.domain.JasperTemplateParameter;
@@ -70,10 +68,12 @@ import org.openlmis.report.exception.ReportingException;
 import org.openlmis.report.exception.ValidationMessageException;
 import org.openlmis.report.i18n.ReportCategoryMessageKeys;
 import org.openlmis.report.i18n.ReportImageMessageKeys;
+import org.openlmis.report.i18n.ReportTranslationBundleProvider;
 import org.openlmis.report.repository.JasperTemplateRepository;
 import org.openlmis.report.repository.ReportCategoryRepository;
 import org.openlmis.report.repository.ReportImageRepository;
 import org.openlmis.report.service.referencedata.RightReferenceDataService;
+import org.openlmis.report.utils.JasperReportDeserializer;
 import org.openlmis.report.utils.Message;
 import org.openlmis.report.utils.ReportingValidationHelper;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -87,6 +87,14 @@ public class JasperTemplateService {
   private static final String DEFAULT_REPORT_TYPE = "Consistency Report";
   private static final String[] ALLOWED_FILETYPES = {"jrxml"};
   private static final String CONFIG_PATH = "/config/reports/";
+
+  private final Map<String, JasperReport> globalHeaderCache = new ConcurrentHashMap<>();
+
+  @Autowired
+  private ReportTranslationBundleProvider translationBundleProvider;
+
+  @Autowired
+  private JasperReportDeserializer reportDeserializer;
 
   @Autowired
   private JasperTemplateRepository jasperTemplateRepository;
@@ -233,7 +241,7 @@ public class JasperTemplateService {
     }
 
     Map<String, Object> parameters = new HashMap<>();
-    ResourceBundle bundle = loadResourceBundle(userLocale);
+    ResourceBundle bundle = translationBundleProvider.getBundle(userLocale);
 
     if (bundle != null) {
       parameters.put(JRParameter.REPORT_RESOURCE_BUNDLE, bundle);
@@ -241,36 +249,6 @@ public class JasperTemplateService {
     }
 
     return parameters;
-  }
-
-  /**
-   * Load translations resource bundle from shared config with fallback to internal translations
-   * bundle.
-   *
-   * @param locale the locale
-   * @return the resource bundle
-   */
-  private ResourceBundle loadResourceBundle(Locale locale) {
-    File resourceBundleDir = new File(CONFIG_PATH + "resourceBundles");
-
-    // Attempt to load from the config
-    if (resourceBundleDir.exists() && resourceBundleDir.isDirectory()) {
-      try {
-        URL[] urls = {resourceBundleDir.toURI().toURL()};
-        try (URLClassLoader externalLoader = new URLClassLoader(urls)) {
-          return ResourceBundle.getBundle("report_translations", locale, externalLoader);
-        }
-      } catch (IOException | MissingResourceException e) {
-        resourceBundleDir = null;
-      }
-    }
-
-    // Fallback to the internal Classpath
-    try {
-      return ResourceBundle.getBundle("resourceBundles/report_translations", locale);
-    } catch (MissingResourceException e) {
-      return null;
-    }
   }
 
   /**
@@ -309,17 +287,30 @@ public class JasperTemplateService {
 
     Map<String, Object> parameters = new HashMap<>();
     File headerFile = new File(CONFIG_PATH + headerName + ".jrxml");
-    if (headerFile.exists()) {
-      try (InputStream is = Files.newInputStream(headerFile.toPath())) {
-        JasperReport globalHeader = JasperCompileManager.compileReport(is);
-        parameters.put("headerTemplate", globalHeader);
-      }
-    } else {
+    if (!headerFile.exists()) {
       return Collections.emptyMap();
     }
+    parameters.put("headerTemplate", getCompiledGlobalHeader(headerName, headerFile));
 
     parameters.putAll(injectDynamicHeaderParams());
     return parameters;
+  }
+
+  /**
+   * Compiling the global header on every generation is expensive, so the compiled report is
+   * cached per header variant (landscape/portrait) for the service lifetime - /config/reports
+   * is populated from the service-configuration image at startup and cannot change at runtime.
+   */
+  private JasperReport getCompiledGlobalHeader(String headerName, File headerFile)
+      throws JRException, IOException {
+    JasperReport cached = globalHeaderCache.get(headerName);
+    if (cached == null) {
+      try (InputStream is = Files.newInputStream(headerFile.toPath())) {
+        cached = JasperCompileManager.compileReport(is);
+      }
+      globalHeaderCache.put(headerName, cached);
+    }
+    return cached;
   }
 
   /**
@@ -376,12 +367,12 @@ public class JasperTemplateService {
    * @throws ReportingException the reporting exception
    */
   public JasperReport loadReport(byte[] template) throws ReportingException {
-    if (template.length == 0) {
+    if (template == null || template.length == 0) {
       return null;
     }
-    try (InputStream is = new ByteArrayInputStream(template)) {
-      return (JasperReport) JRLoader.loadObject(is);
-    } catch (JRException ex) {
+    try {
+      return reportDeserializer.deserialize(template);
+    } catch (InvalidClassException | ClassNotFoundException | ClassCastException ex) {
       throw new ReportingException(ex, ERROR_REPORTING_FILE_INVALID);
     } catch (IOException ex) {
       throw new ReportingException(ex, ERROR_REPORTING_IO, ex.getMessage());
@@ -454,39 +445,55 @@ public class JasperTemplateService {
     }
   }
 
+  private Map<String, JasperTemplateParameter> buildExistingParamMap(JasperTemplate template) {
+    Map<String, JasperTemplateParameter> map = new HashMap<>();
+    if (template.getTemplateParameters() != null) {
+      for (JasperTemplateParameter p : template.getTemplateParameters()) {
+        map.put(p.getName(), p);
+      }
+    }
+    return map;
+  }
+
   private void processJrParameters(JasperTemplate jasperTemplate, JRParameter[] jrParameters)
       throws ReportingException {
-    ArrayList<JasperTemplateParameter> parameters = new ArrayList<>();
+    Map<String, JasperTemplateParameter> existingByName = buildExistingParamMap(jasperTemplate);
+
+    List<JasperTemplateParameter> reconciled = new ArrayList<>();
     Set<ReportImage> images = new HashSet<>();
     int order = 0;
 
     for (JRParameter jrParameter : jrParameters) {
-      if (!jrParameter.isSystemDefined()) {
-        if (jrParameter.isForPrompting()) {
-          JasperTemplateParameter jasperTemplateParameter = createParameter(jrParameter);
-          jasperTemplateParameter.setTemplate(jasperTemplate);
-          jasperTemplateParameter.setDisplayOrder(order++);
-          parameters.add(jasperTemplateParameter);
-        } else if (Image.class.getName().equals(jrParameter.getValueClassName())) {
-          String name = jrParameter.getName();
-          ReportImage reportImage = reportImageRepository.findByName(name);
-          if (reportImage == null) {
-            throw new ReportingException(ReportImageMessageKeys.ERROR_NOT_FOUND_WITH_NAME, name);
-          }
-          images.add(reportImage);
+      if (jrParameter.isSystemDefined()) {
+        continue;
+      }
+
+      if (jrParameter.isForPrompting()) {
+        JasperTemplateParameter parsed = createParameter(jrParameter);
+        JasperTemplateParameter existing = existingByName.get(jrParameter.getName());
+
+        // Reuse the managed row when the parameter already exists so its id and DB-only
+        // metadata survive the re-upload; only create a new row when it is genuinely new.
+        JasperTemplateParameter target = existing != null ? existing : parsed;
+        if (existing != null) {
+          applyParsedFields(target, parsed);
         }
+        target.setTemplate(jasperTemplate);
+        target.setDisplayOrder(order++);
+        replaceDependencies(target, parsed.getDependencies());
+
+        reconciled.add(target);
+      } else if (Image.class.getName().equals(jrParameter.getValueClassName())) {
+        String name = jrParameter.getName();
+        ReportImage reportImage = reportImageRepository.findByName(name);
+        if (reportImage == null) {
+          throw new ReportingException(ReportImageMessageKeys.ERROR_NOT_FOUND_WITH_NAME, name);
+        }
+        images.add(reportImage);
       }
     }
 
-    // Mutate existing collections instead of replacing references, otherwise
-    // Hibernate's orphanRemoval=true throws "collection no longer referenced"
-    // when called on a managed entity (override=true update path).
-    if (jasperTemplate.getTemplateParameters() == null) {
-      jasperTemplate.setTemplateParameters(new ArrayList<>());
-    } else {
-      jasperTemplate.getTemplateParameters().clear();
-    }
-    jasperTemplate.getTemplateParameters().addAll(parameters);
+    syncTemplateParameters(jasperTemplate, reconciled);
 
     if (jasperTemplate.getReportImages() == null) {
       jasperTemplate.setReportImages(new HashSet<>());
@@ -545,6 +552,67 @@ public class JasperTemplateService {
     jasperTemplateParameter.setDependencies(extractDependencies(jrParameter));
 
     return jasperTemplateParameter;
+  }
+
+  // Reconcile the managed parameter collection in place: keep and update the rows still declared
+  // in the file, add the newly declared ones, and let orphanRemoval delete the parameters that
+  // disappeared together with their dependency rows (children-before-parent).
+  private void syncTemplateParameters(JasperTemplate template,
+      List<JasperTemplateParameter> reconciled) {
+    if (template.getTemplateParameters() == null) {
+      template.setTemplateParameters(new ArrayList<>());
+    }
+    List<JasperTemplateParameter> current = template.getTemplateParameters();
+    current.removeIf(parameter -> !reconciled.contains(parameter));
+    for (JasperTemplateParameter parameter : reconciled) {
+      if (!current.contains(parameter)) {
+        current.add(parameter);
+      }
+    }
+  }
+
+  // Copy the fields sourced from the .jrxml onto an already-managed parameter. DB-only metadata
+  // (selectMethod, selectBody) is never present in the file and is left untouched; the optional
+  // API fields are only overwritten when the file actually provides a value.
+  private void applyParsedFields(JasperTemplateParameter target, JasperTemplateParameter parsed) {
+    target.setDisplayName(parsed.getDisplayName());
+    target.setDataType(parsed.getDataType());
+    target.setDefaultValue(parsed.getDefaultValue());
+    target.setOptions(parsed.getOptions());
+    if (parsed.getRequired() != null) {
+      target.setRequired(parsed.getRequired());
+    }
+    if (parsed.getSelectExpression() != null) {
+      target.setSelectExpression(parsed.getSelectExpression());
+    }
+    if (parsed.getSelectProperty() != null) {
+      target.setSelectProperty(parsed.getSelectProperty());
+    }
+    if (parsed.getDisplayProperty() != null) {
+      target.setDisplayProperty(parsed.getDisplayProperty());
+    }
+    if (parsed.getDescription() != null) {
+      target.setDescription(parsed.getDescription());
+    }
+  }
+
+  // Replace a parameter's dependency rows in place and wire the back-reference explicitly, so the
+  // NOT NULL parameterId is always written from a parameter that already holds a persisted id
+  // instead of relying on the @PrePersist callback and Hibernate merge/flush ordering.
+  private void replaceDependencies(JasperTemplateParameter parameter,
+      List<JasperTemplateParameterDependency> parsedDependencies) {
+    // copy first: for a newly parsed parameter the incoming list is the parameter's own
+    // dependencies collection, which the clear() below would otherwise empty before the loop.
+    List<JasperTemplateParameterDependency> incoming = new ArrayList<>(parsedDependencies);
+    if (parameter.getDependencies() == null) {
+      parameter.setDependencies(new ArrayList<>());
+    } else {
+      parameter.getDependencies().clear();
+    }
+    for (JasperTemplateParameterDependency dependency : incoming) {
+      dependency.setParameter(parameter);
+      parameter.getDependencies().add(dependency);
+    }
   }
 
   private void throwIfTemplateWithSameNameAlreadyExists(String name) throws ReportingException {

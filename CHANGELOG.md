@@ -1,6 +1,27 @@
 Upcoming Version / WIP
 ==================
 
+Improvements:
+* [OE-244](https://openlmis.atlassian.net/browse/OE-244): Aligned with OpenLMIS 3.20.2 (core
+  `openlmis-report` 1.6.1), keeping the Eswatini reports unchanged:
+  * Report translation bundle shipped in the service (the keys used by the 3.20.2 requisition,
+    stock management and fulfillment printouts) and merged with the deployment bundle under
+    /config/reports/resourceBundles; a deployment value wins only where it differs from the
+    shipped English text. Merged bundles and the compiled global header are cached until restart.
+  * `POST /api/reports/generate` accepts service-level (trusted client) tokens only, and every
+    compiled report is deserialized through a class allowlist that also accepts crosstab cells.
+  * Template upload with `override=true` keeps parameter ids, API metadata and dependencies.
+  * Dashboard reports need a URL or an Embedded UUID; the URL column is nullable.
+  * Prometheus metrics at `/actuator/prometheus`.
+  * The service stays registered in Consul while its health check fails.
+  * Stock On Hand and Periodic Stock On Hand Summary templates updated to their 1.6.1 versions:
+    labels from the translation bundle, no duplicate/missing Periodic SOH rows (DISTINCT removed),
+    Facility shows "All" instead of `null`.
+  * Build infrastructure as in core 1.6.1: the build syncs both the `messages` and the
+    `report-translations` Transifex resources (pulled translation files are git-ignored), JaCoCo
+    offline instrumentation records PowerMock test coverage, and the unused SonarQube Gradle
+    plugin and `sonar` builder service were removed.
+
 1.0.1 / 2026-08-18
 ==================
 
